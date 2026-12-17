@@ -10,24 +10,30 @@ Key features
 - Bypasses Cloudflare via undetected-chromedriver
 - Handles lazy-loaded listing cards (scrolls to fetch all)
 - Splits Mileage into numeric value + TMU flag
-- Splits Location into city / state / postal_code
-- Deduplicates against an existing master CSV
+- Splits Location into city / state code / postal_code (US and Canada)
+- Stores the auction outcome as a label (Sold, Reserve Not Met...)
+- Deduplicates against an existing master CSV; a re-scraped listing
+  replaces its old row
+- Retries listings that failed in earlier runs
 - Saves after every page (atomic write — safe against crashes)
 - Tracks last completed page in scraper_progress.json
-- All timestamps reported in Mountain Time (America/Edmonton)
+- All timestamps in Mountain Time (America/Edmonton), including auction end
+  times: the browser is pinned to that zone, whatever the machine's clock says
 - Optional Excel snapshot export
 
 Public API
 ----------
-scrape_pages(start_page, end_page, master_path, excel_path, skip_existing)
+scrape_pages(start_page, end_page, master_path, excel_path, skip_existing,
+             retry_failed)
 get_resume_page(lookback, progress_path)
 """
 
+import copy
 import json
+import math
 import os
 import re
 import time
-from datetime import datetime
 from zoneinfo import ZoneInfo
 
 import pandas as pd
@@ -37,6 +43,10 @@ from selenium.webdriver.common.by import By
 from selenium.webdriver.support.ui import WebDriverWait
 from selenium.webdriver.support import expected_conditions as EC
 from selenium.common.exceptions import TimeoutException
+
+from parsing import (
+    clean_title, normalize_ended_at, now_mountain, parse_location, status_label,
+)
 
 BASE_URL          = "https://carsandbids.com"
 CHROME_VERSION    = None   # None = auto-detect installed Chrome; set an int to pin
@@ -50,11 +60,18 @@ REQUEST_DELAY     = 4
 CARD_SELECTOR     = "ul.cnb-auctions-grid li.auction-item"
 LIST_PAGE_TIMEOUT = 300
 DETAIL_PAGE_TIMEOUT = 300
+# Experience and memorabilia lots have no quick-facts (specs) section, so after
+# the auction stats have rendered the scraper waits only this long for it.
+QUICK_FACTS_GRACE = 10
 LIST_PAGE_RETRIES = 30
 LOOKBACK_PAGES    = 5
 PROGRESS_FILE     = "scraper_progress.json"
 
-MOUNTAIN_TZ = ZoneInfo("America/Edmonton")
+# Listing pages render the end time in the browser's time zone, which follows
+# the machine's unless pinned; some past rows came out in UTC or Pacific time.
+BROWSER_TIMEZONE  = "America/Edmonton"
+
+NUMERIC_COLUMNS = ['mileage', 'bid_amount', 'bids', 'views', 'watching']
 
 COLUMN_ORDER = [
     'auction_id', 'url', 'title',
@@ -75,7 +92,9 @@ COLUMN_ORDER = [
 # ---------------------------------------------------------------------------
 
 def _now_mst():
-    return datetime.now(tz=MOUNTAIN_TZ)
+    # Not datetime.now(ZoneInfo("America/Edmonton")): the tzdata package doesn't
+    # know Alberta kept UTC-6 from Nov 2026 and would report an hour early.
+    return now_mountain()
 
 
 def _fmt_time(dt=None):
@@ -182,7 +201,23 @@ def _make_driver():
     options.add_argument('--disable-dev-shm-usage')
     version_main = CHROME_VERSION or _detect_chrome_major()
     print(f"Launching Chrome (driver version_main={version_main})")
-    return uc.Chrome(options=options, headless=False, version_main=version_main)
+    driver = uc.Chrome(options=options, headless=False, version_main=version_main)
+    try:
+        driver.execute_cdp_cmd('Emulation.setTimezoneOverride',
+                               {'timezoneId': BROWSER_TIMEZONE})
+    except Exception as e:
+        print(f"Could not pin the browser time zone ({e}); "
+              f"end times will be converted from the browser's own zone.")
+    return driver
+
+
+def _browser_zone(driver):
+    """The zone the page renders times in (None if it can't be read)."""
+    try:
+        return ZoneInfo(driver.execute_script(
+            "return Intl.DateTimeFormat().resolvedOptions().timeZone"))
+    except Exception:
+        return None
 
 
 def _scroll_to_load_all(driver, pause=1.5):
@@ -203,19 +238,19 @@ def _scroll_to_load_all(driver, pause=1.5):
 # ---------------------------------------------------------------------------
 
 def _auction_id_from_url(url):
-    m = re.search(r'/auctions/([^/]+)/', url)
+    m = re.search(r'/auctions/([^/?#]+)', url)
     return m.group(1) if m else None
 
 
 def _parse_location(text):
+    """
+    (city, state, postal_code) from the free-text Location quick-fact, with
+    the state or province as a two-letter code (see parsing.parse_location).
+    Text that names no US state or Canadian province is kept whole in city.
+    """
     if not text:
         return None, None, None
-    try:
-        city_part, state_postal = text.split(", ", 1)
-        state, postal = state_postal.split(" ", 1)
-        return city_part.strip(), state.strip(), postal.strip()
-    except Exception:
-        return text.strip(), None, None
+    return parse_location(text) or (text.strip(), None, None)
 
 
 def _parse_mileage(text):
@@ -317,25 +352,33 @@ def _extract_stats(soup):
 
 
 def _extract_status(soup):
+    """
+    Auction outcome: Sold, Sold After, Sold After (Undisclosed),
+    Reserve Not Met or Canceled. The bid bar reads e.g. "Sold for $93,000";
+    the amount goes to bid_amount. Unrecognised wording is kept as it reads.
+    """
     bid_bar = soup.select_one('div.bid-bar')
     if not bid_bar:
         return None
     if 'sold' in bid_bar.get('class', []):
         return 'Sold'
     status_span = bid_bar.select_one('li.ended span.value')
-    return status_span.get_text(strip=True) if status_span else 'Ended'
+    return status_label(status_span.get_text(strip=True)) if status_span else 'Ended'
 
 
 def _extract_title(soup):
     h4 = soup.select_one('h4.details-subheading')
     if h4:
-        nr_tag = h4.find('span', class_='cnb-nr-tag')
-        if nr_tag:
-            nr_tag.extract()
-        return h4.get_text(strip=True)
+        h4 = copy.copy(h4)      # leave the page intact: _extract_stats reads the tag
+        for tag in h4.select('span.cnb-nr-tag'):
+            tag.decompose()
+        # The heading ends in a "· Reserve" badge; the reserve column has it.
+        return clean_title(h4.get_text(' ', strip=True))
     page_title = soup.find('title')
     if page_title:
-        return page_title.get_text().split(' | ')[0].strip()
+        # "2005 Lexus SC 430 auction - Cars & Bids"
+        text = page_title.get_text().split(' | ')[0].strip()
+        return re.sub(r'\s+(?:auction|VIN: .* for Sale)\s+-\s+Cars & Bids$', '', text)
     return None
 
 
@@ -351,9 +394,21 @@ def _wait_for(driver, css_selector, timeout):
 
 def _extract_listing(driver, url):
     driver.get(url)
-    _wait_for(driver, 'div.cnb-details-quick-facts', DETAIL_PAGE_TIMEOUT)
+    # Every finished auction shows its stats; vehicles also have quick-facts.
+    if not _wait_for(driver, 'div.cnb-details-quick-facts, div.cnb-details-stats ul.stats li',
+                     DETAIL_PAGE_TIMEOUT):
+        raise TimeoutError(f"listing did not load within {DETAIL_PAGE_TIMEOUT}s")
+    _wait_for(driver, 'div.cnb-details-quick-facts', QUICK_FACTS_GRACE)
     time.sleep(1)
-    soup = BeautifulSoup(driver.page_source, 'lxml')
+    return _parse_listing(driver.page_source, url, _browser_zone(driver))
+
+
+def _parse_listing(html, url, browser_zone=None):
+    """
+    One master row from a rendered listing page. ``browser_zone`` is the zone
+    the page was rendered in; end times without a zone label are read in it.
+    """
+    soup = BeautifulSoup(html, 'lxml')
 
     specs = _extract_specs(soup)
     stats = _extract_stats(soup)
@@ -387,7 +442,9 @@ def _extract_listing(driver, url):
         'reserve':        stats.get('reserve'),
         'status':         _extract_status(soup),
         'bid_amount':     _clean_number(stats.get('bid_amount')),
-        'ended_at':       stats.get('Ended'),
+        # "Apr 30, 2026 1:20 PM MDT"; converted to Mountain time if the
+        # browser rendered it in another zone.
+        'ended_at':       normalize_ended_at(stats.get('Ended'), browser_zone),
         'bids':           _clean_number(stats.get('Bids')),
         'views':          _clean_number(stats.get('Views')),
         'watching':       _clean_number(stats.get('Watching')),
@@ -430,11 +487,60 @@ def _get_listing_urls(driver, page):
 # ---------------------------------------------------------------------------
 
 def _load_master(master_path):
+    """
+    Read the master as text, so every value is written back exactly as it was
+    (ZIP codes keep their leading zeros; numbers aren't re-typed as floats).
+
+    Returns the frame and the IDs of listings already scraped successfully.
+    Rows holding only an ID and URL (failed scrapes) don't count as scraped.
+    """
     if not os.path.exists(master_path):
-        return pd.DataFrame(columns=COLUMN_ORDER), set()
-    df   = pd.read_csv(master_path)
-    seen = set(df['auction_id'].dropna().astype(str)) if 'auction_id' in df.columns else set()
+        return pd.DataFrame(columns=COLUMN_ORDER, dtype=str), set()
+    df = pd.read_csv(master_path, dtype=str, keep_default_na=False)
+    df = df.reindex(columns=COLUMN_ORDER, fill_value='')
+
+    junk = ~(df['auction_id'].str.fullmatch(r'[A-Za-z0-9]+')
+             & df['url'].str.startswith(f"{BASE_URL}/auctions/"))
+    if junk.any():
+        print(f"Dropping {int(junk.sum())} rows that are not listings "
+              f"(e.g. git merge-conflict markers)")
+        df = df[~junk].reset_index(drop=True)
+
+    # Earlier versions re-read the file with type inference, so any blank in a
+    # numeric column turned the whole column into floats ("76300.0").
+    for col in NUMERIC_COLUMNS:
+        df[col] = df[col].str.replace(r'^(-?\d+)\.0+$', r'\1', regex=True)
+
+    seen = set(df.loc[df['title'] != '', 'auction_id'])
     return df, seen
+
+
+def _as_text(value):
+    """A scraped value as it is stored in the CSV: 76300, not 76300.0."""
+    if value is None or (isinstance(value, float) and math.isnan(value)):
+        return ''
+    if isinstance(value, float) and value.is_integer():
+        return str(int(value))
+    return str(value)
+
+
+def _merge_rows(master_df, rows):
+    """Add scraped rows to the master; each replaces any earlier row for its auction."""
+    new = pd.DataFrame([[_as_text(row.get(col)) for col in COLUMN_ORDER] for row in rows],
+                       columns=COLUMN_ORDER, dtype=str)
+    new = new.drop_duplicates('auction_id', keep='last')
+    keep = ~master_df['auction_id'].isin(new['auction_id'])
+    return pd.concat([master_df[keep], new], ignore_index=True)
+
+
+def _typed(df):
+    """The master with numbers as numbers and blanks as missing, for R and Excel."""
+    out = df.where(df != '')
+    for col in NUMERIC_COLUMNS:
+        out[col] = pd.to_numeric(df[col], errors='coerce')
+    # Nullable boolean, so R gets a logical vector (TRUE/FALSE/NA), not a list.
+    out['mileage_tmu'] = df['mileage_tmu'].map({'True': True, 'False': False}).astype('boolean')
+    return out
 
 
 def _save_master(df, master_path):
@@ -449,6 +555,33 @@ def _save_master(df, master_path):
 # Public entry point
 # ---------------------------------------------------------------------------
 
+def _scrape_urls(driver, urls, seen_ids):
+    """
+    Scrape each listing. A listing that errors becomes an ID-only row, which
+    the next run retries -- unless the master already has a good row for it,
+    which is then kept.
+    """
+    rows = []
+    for i, url in enumerate(urls, 1):
+        try:
+            print(f"  [{i}/{len(urls)}] {url}")
+            row = _extract_listing(driver, url)
+            rows.append(row)
+            seen_ids.add(row['auction_id'])
+            print(f"    -> {row.get('title')} | {row.get('status')} | ${row.get('bid_amount')}")
+        except Exception as e:
+            print(f"    ERROR at {_fmt_time()}: {e}")
+            if _auction_id_from_url(url) not in seen_ids:
+                rows.append({
+                    'auction_id': _auction_id_from_url(url),
+                    'url':        url,
+                    'scraped_at': _now_mst().isoformat(timespec='seconds'),
+                })
+
+        time.sleep(REQUEST_DELAY)
+    return rows
+
+
 def scrape_pages(
     start_page    = None,
     end_page      = None,
@@ -457,9 +590,10 @@ def scrape_pages(
     skip_existing = True,
     lookback      = LOOKBACK_PAGES,
     progress_path = PROGRESS_FILE,
+    retry_failed  = True,
 ):
     """
-    Scrape past-auction pages and append new rows to master_data.csv.
+    Scrape past-auction pages and add new rows to master_data.csv.
 
     Parameters
     ----------
@@ -467,23 +601,28 @@ def scrape_pages(
     end_page      : int | None  Last page (inclusive).  None = run until empty page.
     master_path   : str         Persistent CSV — created if missing.
     excel_path    : str | None  Also export master as .xlsx after the run.
-    skip_existing : bool        Skip auction_ids already in master.
+    skip_existing : bool        Skip listings already scraped successfully. With
+                                False, listings are scraped again and the new
+                                row replaces the old one.
     lookback      : int         Pages to rewind from checkpoint when auto-resuming.
     progress_path : str         Path to the JSON checkpoint file.
+    retry_failed  : bool        First re-scrape listings that failed in earlier
+                                runs (rows holding only an ID and URL).
     """
     if start_page is None:
         start_page = get_resume_page(lookback, progress_path)
 
     master_df, seen_ids = _load_master(master_path)
+    retry_urls = master_df.loc[master_df['title'] == '', 'url'].tolist() if retry_failed else []
     run_start = _now_mst()
 
     print(f"Run started:  {_fmt_time(run_start)}")
-    print(f"Master:       {len(master_df)} existing rows ({len(seen_ids)} unique IDs)")
+    print(f"Master:       {len(master_df)} existing rows ({len(seen_ids)} scraped listings)")
     end_label = str(end_page) if end_page is not None else "until empty page"
     print(f"Pages:        {start_page} -> {end_label}\n")
 
     driver   = _make_driver()
-    total_added = 0
+    total_scraped = total_failed = 0
     page_range = (
         range(start_page, end_page + 1)
         if end_page is not None
@@ -491,6 +630,16 @@ def scrape_pages(
     )
 
     try:
+        if retry_urls:
+            print(f"=== RETRY | {len(retry_urls)} listings that failed in earlier runs ===")
+            rows = _scrape_urls(driver, retry_urls, seen_ids)
+            master_df = _merge_rows(master_df, rows)
+            _save_master(master_df, master_path)
+            recovered = sum(1 for row in rows if row.get('title'))
+            total_scraped += recovered
+            total_failed += len(retry_urls) - recovered
+            print(f"  Recovered {recovered} / {len(retry_urls)}\n")
+
         for page in page_range:
             page_start = _now_mst()
             print(f"=== PAGE {page} | {_fmt_time(page_start)} ===")
@@ -510,31 +659,15 @@ def scrape_pages(
             # Per-page buffer — must be reset each page. Rows already merged
             # into master_df below must NOT be carried over and re-appended on
             # the next page (that was the duplication bug).
-            page_rows = []
+            page_rows = _scrape_urls(driver, urls, seen_ids)
+            scraped = sum(1 for row in page_rows if row.get('title'))
+            total_scraped += scraped
+            total_failed += len(urls) - scraped
 
-            for i, url in enumerate(urls, 1):
-                try:
-                    print(f"  [{i}/{len(urls)}] {url}")
-                    row = _extract_listing(driver, url)
-                    page_rows.append(row)
-                    seen_ids.add(row['auction_id'])
-                    print(f"    -> {row.get('title')} | {row.get('status')} | ${row.get('bid_amount')}")
-                except Exception as e:
-                    print(f"    ERROR at {_fmt_time()}: {e}")
-                    page_rows.append({
-                        'auction_id': _auction_id_from_url(url),
-                        'url':        url,
-                        'scraped_at': _now_mst().isoformat(timespec='seconds'),
-                    })
-
-                time.sleep(REQUEST_DELAY)
-
-            # Append only THIS page's rows to master, then save + checkpoint.
+            # Merge only THIS page's rows into master, then save + checkpoint.
             if page_rows:
-                master_df = pd.concat([master_df, pd.DataFrame(page_rows)],
-                                      ignore_index=True)
+                master_df = _merge_rows(master_df, page_rows)
                 _save_master(master_df, master_path)
-                total_added += len(page_rows)
 
             _save_progress(page, progress_path)
 
@@ -544,14 +677,16 @@ def scrape_pages(
     finally:
         driver.quit()
 
+    typed = _typed(master_df)
     if excel_path:
-        master_df.to_excel(excel_path, index=False)
+        typed.to_excel(excel_path, index=False)
         print(f"Excel snapshot -> {excel_path}")
 
     print(f"\nRun finished: {_fmt_time()}")
     print(f"Total elapsed: {_elapsed(run_start)}")
-    print(f"Added this run: {total_added} rows | Master total: {len(master_df)} rows")
-    return master_df
+    print(f"Scraped this run: {total_scraped} listings | Failed: {total_failed} "
+          f"| Master total: {len(master_df)} rows")
+    return typed
 
 
 def _infinite_range(start):
